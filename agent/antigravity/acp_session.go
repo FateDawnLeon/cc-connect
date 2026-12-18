@@ -63,6 +63,7 @@ func (e *agyACPRPCError) Error() string {
 
 const (
 	agyACPDefaultTurnTimeout = 15 * time.Minute
+	agyACPDefaultIdleTimeout = 10 * time.Minute
 	agyACPSettlementTimeout  = 45 * time.Second
 )
 
@@ -95,6 +96,9 @@ type agyACPSession struct {
 	turnTimer             *time.Timer
 	turnSequence          uint64
 	turnDeadline          time.Time
+	idleTimeout           time.Duration
+	idleTimer             *time.Timer
+	idleGeneration        uint64
 	usageIncomplete       bool
 	contextPrompt         int64
 	reportedContextWindow int
@@ -312,6 +316,7 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 			timeout = agyACPDefaultTurnTimeout
 		}
 		s.armACPTurnTimeout(timeout)
+		s.resetACPIdleTimeout(timeout)
 	}
 	s.stateMu.Unlock()
 	if handover != nil {
@@ -349,21 +354,61 @@ func (s *agyACPSession) armACPTurnTimeout(timeout time.Duration) {
 		if sequence != s.turnSequence || s.turnDeadline != deadline || len(s.prompts) == 0 || s.ctx.Err() != nil {
 			return
 		}
-		err := errors.New("antigravity ACP prompt timed out before a terminal response")
-		// Fence the process: late responses or updates must not contaminate
-		// the next turn. Flush buffered text and counters before stopping it.
-		s.alive.Store(false)
-		for _, pending := range s.prompts {
-			if pending.handover != nil {
-				pending.handover <- err
-			}
-		}
-		clear(s.prompts)
-		s.turnError = err
-		s.usageIncomplete = true
-		s.finishACPTurn()
-		s.cancel()
+		s.expireACPTurn(errors.New("antigravity ACP prompt timed out before a terminal response"))
 	})
+}
+
+// Called with stateMu held. Returns the effective inactivity timeout for a turn.
+// When idleTimeout is unset and the hard turn timeout exceeds the default idle
+// window (e.g. timeout_mins = 60), default to agyACPDefaultIdleTimeout so an
+// active turn can run up to the hard ceiling while a truly stuck turn fails fast.
+func (s *agyACPSession) effectiveIdleTimeout(hardTimeout time.Duration) time.Duration {
+	if s.idleTimeout > 0 {
+		return s.idleTimeout
+	}
+	if hardTimeout > agyACPDefaultIdleTimeout {
+		return agyACPDefaultIdleTimeout
+	}
+	return 0
+}
+
+// Called with stateMu held. Resets the inactivity timer on each live session update.
+func (s *agyACPSession) resetACPIdleTimeout(hardTimeout time.Duration) {
+	idle := s.effectiveIdleTimeout(hardTimeout)
+	if idle <= 0 || len(s.prompts) == 0 || s.ctx.Err() != nil {
+		return
+	}
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+	}
+	s.idleGeneration++
+	gen := s.idleGeneration
+	sequence := s.turnSequence
+	s.idleTimer = time.AfterFunc(idle, func() {
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		if sequence != s.turnSequence || gen != s.idleGeneration || len(s.prompts) == 0 || s.ctx.Err() != nil {
+			return
+		}
+		s.expireACPTurn(fmt.Errorf("antigravity ACP prompt timed out after %v of inactivity", idle))
+	})
+}
+
+// Called with stateMu held.
+func (s *agyACPSession) expireACPTurn(err error) {
+	// Fence the process: late responses or updates must not contaminate
+	// the next turn. Flush buffered text and counters before stopping it.
+	s.alive.Store(false)
+	for _, pending := range s.prompts {
+		if pending.handover != nil {
+			pending.handover <- err
+		}
+	}
+	clear(s.prompts)
+	s.turnError = err
+	s.usageIncomplete = true
+	s.finishACPTurn()
+	s.cancel()
 }
 
 func (s *agyACPSession) emitACP(event core.Event) {
@@ -532,6 +577,10 @@ func (s *agyACPSession) finishACPTurn() {
 		s.turnTimer.Stop()
 		s.turnTimer = nil
 	}
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
 	s.flushACPThought()
 	s.flushACPText(core.EventText)
 	if s.turnError != nil {
@@ -575,6 +624,13 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 	// Context usage describes the session, even between prompt turns.
 	if len(s.prompts) == 0 && u.Kind != "usage_update" {
 		return
+	}
+	if len(s.prompts) > 0 {
+		hardTimeout := s.timeout
+		if hardTimeout <= 0 {
+			hardTimeout = agyACPDefaultTurnTimeout
+		}
+		s.resetACPIdleTimeout(hardTimeout)
 	}
 	switch u.Kind {
 	case "agent_thought_chunk":
